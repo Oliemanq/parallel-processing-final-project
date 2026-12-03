@@ -44,7 +44,126 @@ __global__ void findNeighbors(const float* x, const float* y, int* neighborCount
             count++;
         }
     }
+}
+__global__ void initializeClusters(
+    const int* corePoints,
+    int* clusterLabels,
+    int N
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
 
+    if (i >= N) return;
+
+    clusterLabels[i] = corePoints[i] ? i : -1;
+}
+__global__ void propagateClusters(
+    const float* x,
+    const float* y,
+    const int* corePoints,
+    const int* oldLabels,
+    int* newLabels,
+    int* changed,
+    int N,
+    float epsilon
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= N) return;
+
+    if (!corePoints[i]) {
+        newLabels[i] = -1;
+        return;
+    }
+
+    float xi = x[i];
+    float yi = y[i];
+
+    float epsilonSquared = epsilon * epsilon;
+
+    int smallestLabel = oldLabels[i];
+
+    for (int j = 0; j < N; j++) {
+
+        if (!corePoints[j]) continue;
+
+        float dx = xi - x[j];
+        float dy = yi - y[j];
+
+        float distanceSquared = dx * dx + dy * dy;
+
+        if (distanceSquared <= epsilonSquared &&
+            oldLabels[j] < smallestLabel) {
+
+            smallestLabel = oldLabels[j];
+        }
+    }
+
+    newLabels[i] = smallestLabel;
+
+    if (smallestLabel != oldLabels[i]) {
+        atomicExch(changed, 1);
+    }
+}
+__global__ void assignBorderPoints(
+    const float* x,
+    const float* y,
+    const int* corePoints,
+    const int* clusterLabels,
+    int* finalLabels,
+    int N,
+    float epsilon
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= N) return;
+
+    if (corePoints[i]) {
+        finalLabels[i] = clusterLabels[i];
+        return;
+    }
+
+    float xi = x[i];
+    float yi = y[i];
+
+    float epsilonSquared = epsilon * epsilon;
+
+    int assignedCluster = -1;
+
+    for (int j = 0; j < N; j++) {
+
+        if (!corePoints[j]) continue;
+
+        float dx = xi - x[j];
+        float dy = yi - y[j];
+
+        float distanceSquared = dx * dx + dy * dy;
+
+        if (distanceSquared <= epsilonSquared) {
+
+            int neighborCluster = clusterLabels[j];
+
+            if (assignedCluster == -1 ||
+                neighborCluster < assignedCluster) {
+
+                assignedCluster = neighborCluster;
+            }
+        }
+    }
+
+    finalLabels[i] = assignedCluster;
+}
+__global__ void identifyNoise(
+    int* finalLabels,
+    int N
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= N) return;
+
+    if (finalLabels[i] == -1) {
+        finalLabels[i] = -2;
+    }
+}
 
     if(count < minPnt) {
         neighborCount[i] = -1; 
@@ -53,7 +172,7 @@ __global__ void findNeighbors(const float* x, const float* y, int* neighborCount
         neighborCount[i] = count;
     }
     
-}
+
 
 
 
