@@ -109,23 +109,30 @@ int serialNeighborResult(const std::vector<float>& x,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc < 2 || argc > 5) {
+    if (argc > 3) {
         std::cerr << "Usage: " << argv[0]
-                  << " <num_points> [epsilon=0.5] [min_points=5]"
-                     " [threads_per_block=256]\n";
+                  << " [epsilon=0.5] [threads_per_block=256]\n";
         return EXIT_FAILURE;
     }
 
-    const int n =
-        parseInt(argv[1], "num_points", std::numeric_limits<int>::max());
-    const float epsilon = argc > 2 ? parseFloat(argv[2], "epsilon") : 0.5f;
-    const int minPoints =
-        argc > 3
-            ? parseInt(argv[3], "min_points", std::numeric_limits<int>::max())
-            : 5;
+    int n;
+    std::cout << "Enter the number of elements desired: ";
+    if (!(std::cin >> n) || n < 1) {
+        std::cerr << "Invalid number of elements\n";
+        return EXIT_FAILURE;
+    }
+
+    int minPoints;
+    std::cout << "Enter min points: ";
+    if (!(std::cin >> minPoints) || minPoints < 1) {
+        std::cerr << "Invalid min points\n";
+        return EXIT_FAILURE;
+    }
+
+    const float epsilon = argc > 1 ? parseFloat(argv[1], "epsilon") : 0.5f;
     const int threads =
-        argc > 4
-            ? parseInt(argv[4], "threads_per_block", MAX_THREADS_PER_BLOCK)
+        argc > 2
+            ? parseInt(argv[2], "threads_per_block", MAX_THREADS_PER_BLOCK)
             : 256;
     if (epsilon < 0.0f) {
         std::cerr << "epsilon must be non-negative\n";
