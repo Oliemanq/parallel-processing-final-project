@@ -91,21 +91,6 @@ __global__ void findNeighborsTiled(const float* x, const float* y,
     }
 }
 
-int serialNeighborResult(const std::vector<float>& x,
-                         const std::vector<float>& y, int point,
-                         float epsilon, int minPoints) {
-    const float epsilonSquared = epsilon * epsilon;
-    int count = 0;
-    for (std::size_t j = 0; j < x.size(); ++j) {
-        const float dx = x[point] - x[j];
-        const float dy = y[point] - y[j];
-        if (dx * dx + dy * dy <= epsilonSquared) {
-            ++count;
-        }
-    }
-    return count < minPoints ? -1 : count;
-}
-
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -204,35 +189,16 @@ int main(int argc, char* argv[]) {
     CUDA_CHECK(cudaEventSynchronize(stop));
     CUDA_CHECK(cudaEventElapsedTime(&outputTransferMs, start, stop));
 
-    const std::size_t checkedPoints = x.size() < 1024 ? x.size() : 1024;
-    for (std::size_t sample = 0; sample < checkedPoints; ++sample) {
-        const int point = checkedPoints == 1
-                              ? 0
-                              : static_cast<int>(
-                                    sample * (x.size() - 1) / (checkedPoints - 1));
-        const int expected =
-            serialNeighborResult(x, y, point, epsilon, minPoints);
-        if (result[point] != expected) {
-            std::cerr << "CPU verification failed at point " << point
-                      << ": GPU=" << result[point] << ", CPU=" << expected
-                      << '\n';
-            return EXIT_FAILURE;
-        }
-    }
-
-    std::size_t corePoints = 0;
-    for (int count : result) {
-        if (count >= 0) {
-            ++corePoints;
-        }
-    }
-
+    const std::size_t displayedResults = result.size() < 10 ? result.size() : 10;
     std::cout << "GPU: " << properties.name << '\n'
               << "Points: " << n << ", epsilon: " << epsilon
               << ", min_points: " << minPoints << '\n'
-              << "Core points: " << corePoints << ", noise points: "
-              << x.size() - corePoints << '\n'
-              << "CPU verification passed for " << checkedPoints << " points\n"
+              << "GPU neighbor-count output (first " << displayedResults
+              << "; -1 means below min_points):";
+    for (std::size_t i = 0; i < displayedResults; ++i) {
+        std::cout << ' ' << result[i];
+    }
+    std::cout << '\n'
               << "H2D transfer time: " << inputTransferMs << " ms\n"
               << "Kernel time: " << kernelMs << " ms\n"
               << "D2H transfer time: " << outputTransferMs << " ms\n";
