@@ -4,10 +4,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <limits>
-#include <string>
 #include <vector>
 
 namespace {
@@ -45,40 +43,6 @@ int parseInt(const char* text, const char* name, long maximum) {
         std::exit(EXIT_FAILURE);
     }
     return static_cast<int>(value);
-}
-
-bool loadDataset(const std::string& path, std::vector<float>& x,
-                 std::vector<float>& y) {
-    std::ifstream input(path);
-    if (!input) {
-        std::cerr << "Could not open dataset: " << path << '\n';
-        return false;
-    }
-
-    while (true) {
-        float pointX;
-        float pointY;
-        if (!(input >> pointX)) {
-            if (input.eof()) {
-                break;
-            }
-            std::cerr << "Invalid x coordinate in dataset: " << path << '\n';
-            return false;
-        }
-        if (!(input >> pointY) || !std::isfinite(pointX) ||
-            !std::isfinite(pointY)) {
-            std::cerr << "Invalid or incomplete point in dataset: " << path << '\n';
-            return false;
-        }
-        x.push_back(pointX);
-        y.push_back(pointY);
-    }
-
-    if (x.empty()) {
-        std::cerr << "Dataset contains no points: " << path << '\n';
-        return false;
-    }
-    return true;
 }
 
 __global__ void findNeighborsTiled(const float* x, const float* y,
@@ -147,11 +111,13 @@ int serialNeighborResult(const std::vector<float>& x,
 int main(int argc, char* argv[]) {
     if (argc < 2 || argc > 5) {
         std::cerr << "Usage: " << argv[0]
-                  << " <dataset.txt> [epsilon=0.5] [min_points=5]"
+                  << " <num_points> [epsilon=0.5] [min_points=5]"
                      " [threads_per_block=256]\n";
         return EXIT_FAILURE;
     }
 
+    const int n =
+        parseInt(argv[1], "num_points", std::numeric_limits<int>::max());
     const float epsilon = argc > 2 ? parseFloat(argv[2], "epsilon") : 0.5f;
     const int minPoints =
         argc > 3
@@ -166,15 +132,12 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    std::vector<float> x;
-    std::vector<float> y;
-    if (!loadDataset(argv[1], x, y)) {
-        return EXIT_FAILURE;
-    }
-    if (x.size() >
-        static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        std::cerr << "Dataset is too large for this implementation\n";
-        return EXIT_FAILURE;
+    std::vector<float> x(n);
+    std::vector<float> y(n);
+    std::srand(0);
+    for (int i = 0; i < n; ++i) {
+        x[i] = static_cast<float>(std::rand() % 1000) / 100.0f;
+        y[i] = static_cast<float>(std::rand() % 1000) / 100.0f;
     }
 
     cudaDeviceProp properties;
@@ -187,7 +150,6 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    const int n = static_cast<int>(x.size());
     const std::size_t pointBytes = x.size() * sizeof(float);
     const std::size_t resultBytes = x.size() * sizeof(int);
     const int blocks = (n - 1) / threads + 1;
