@@ -10,6 +10,7 @@
 #include <iostream>  
 
 
+using namespace std; 
 
 #define CUDA_CHECK(err) { \
     if(err != cudaSuccess) { \
@@ -19,44 +20,200 @@
     } \
 }
 
-
-__global__ void findNeighbors(const float* x, const float* y, int* neighborCount, int N, float epsilon, int minPnt) {
+__global__ void findNeighbors(
+		const float* x, 
+		const float* y, 
+		int* neighborCount, 
+		int* isCore,
+		int* label,
+		int N, 
+		float epsilon, 
+		int minPnt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if (i >= N)
-        return;
-
-    int count = 0;
-
-    float xi = x[i];
-    float yi = y[i];
+    
+    extern __shared__ float s_mem[]; 
+    float* s_x = s_mem;
+    float* s_y = &s_mem[N]; 
 
     float epsilonSquared = epsilon * epsilon;
 
-    for (int j = 0; j < N; j++) {
+    for (int j = threadIdx.x; j < N; j+=blockDim.x) {
 
-        float dx = xi - x[j];
-        float dy = yi - y[j];
+        s_x[j] = x[j];
+		s_y[j] = y[j];
+    }
 
-        float distanceSquared = dx*dx + dy*dy;
+    __syncthreads(); 
 
-        if (distanceSquared <= epsilonSquared) {
-            count++;
-        }
+    if(i >= N) {
+
+	    return; 
+    }
+
+    int count = 0; 
+    
+    for(int k = 0; k < N; k++) {
+	    float dx = s_x[i] - s_x[k]; 
+	    float dy = s_y[i] - s_y[k]; 
+
+	    float distanceSquared = dx*dx + dy*dy; 
+
+	    if(distanceSquared <= epsilonSquared) {
+		    count++; 
+	    }
     }
 
 
-    if(count < minPnt) {
-        neighborCount[i] = -1; 
+
+    neighborCount[i] = count; 
+
+    if(count >= minPnt) {
+	    isCore[i] = 1; 
+	    label[i] = i; 
     }
     else {
-        neighborCount[i] = count;
+	    isCore[i] = 0; 
+	    label[i] = -1; 
     }
+
     
 }
 
 
+__global__ void propagateLabels(
+		const float* x, 
+		const float* y, 
+		const int* isCore, 
+		int* labels, 
+		int* globalChanged, 
+		int N, 
+		float epsilon
+		) {
+	extern __shared__ float s_mem[]; 
+	float* s_x = s_mem; 
+	float* s_y = &s_mem[N]; 
 
+	__shared__ int s_changed; 
+
+	int i = blockIdx.x * blockDim.x + threadIdx.x; 
+
+	if (threadIdx.x == 0) {
+		s_changed = 0; 
+
+	}
+
+	for (int k = threadIdx.x; k < N; k += blockDim.x) {
+		s_x[k] = x[k]; 
+		s_y[k] = y[k]; 
+	}
+
+	__syncthreads(); 
+
+	if (i < N) {
+		float epsilonSquared = epsilon * epsilon; 
+		int myLabel = labels[i]; 
+		int newLabel = myLabel; 
+
+		for(int j = 0; j < N; j++) {
+			if(isCore[j] == 1) {
+				float dx = s_x[i] - s_x[j]; 
+				float dy = s_y[i] - s_y[j];
+				float distanceSquared = dx*dx + dy*dy; 
+
+				if(distanceSquared <= epsilonSquared) {
+					int neighborLabel = labels[j]; 
+					if(neighborLabel != -1 && (newLabel == -1 || neighborLabel < newLabel)) {
+						newLabel = neighborLabel; 
+					}
+				}
+			}
+		}
+
+		if (newLabel != myLabel) {
+			labels[i] = newLabel; 
+			s_changed = 1; 
+		}
+	}
+	__syncthreads(); 
+
+	if(threadIdx.x == 0 && s_changed == 1) {
+		*globalChanged = 1; 
+	}
+}
+
+
+
+
+void dbscanHost(
+		const float* hostX, 
+		const float* hostY, 
+		int* hostLabels, 
+		int n, 
+		float epsilon, 
+		int minPnt
+	       ){
+	float* deviceY; 
+	float* deviceX;
+    int* deviceNeighborCount;
+    int* deviceIsCore; 
+    int* deviceLabels; 
+    int* deviceChanged; 
+
+
+    size_t sharedBytes = 2 * n * sizeof(float); 
+
+
+    CUDA_CHECK(cudaMalloc((void**)&deviceNeighborCount, (n * sizeof(int))));
+    CUDA_CHECK(cudaMalloc((void**)&deviceX, (n * sizeof(float))));
+    CUDA_CHECK(cudaMalloc((void**)&deviceY, (n * sizeof(float))));
+    CUDA_CHECK(cudaMalloc((void**)&deviceIsCore, (n * sizeof(int))));
+    CUDA_CHECK(cudaMalloc((void**)&deviceLabels, (n * sizeof(int))));
+    CUDA_CHECK(cudaMalloc((void**)&deviceChanged, (sizeof(int))));
+
+
+	CUDA_CHECK(cudaMemcpy(deviceX, hostX, n * sizeof(int), cudaMemcpyHostToDevice)); 
+	CUDA_CHECK(cudaMemcpy(deviceY, hostY, n * sizeof(int), cudaMemcpyHostToDevice)); 
+
+
+    
+
+
+
+	int threadsPerBlock = 256; 
+	int blocks = (n * threadsPerBlock - 1) / threadsPerBlock; 
+
+	findNeighbors <<<blocks, threadsPerBlock, sharedBytes>>> (
+			deviceX, deviceY, deviceNeighborCount, deviceIsCore, deviceLabels, n, epsilon, minPnt); 
+
+	cudaDeviceSynchronize(); 
+
+
+	int hostChanged = 1; 
+	while (hostChanged) {
+		hostChanged = 0; 
+		CUDA_CHECK(cudaMemcpy(deviceChanged, &hostChanged, sizeof(int), cudaMemcpyHostToDevice)); 
+		propagateLabels<<<blocks, threadsPerBlock, sharedBytes>>> (
+				deviceX, deviceY, deviceIsCore, deviceLabels, deviceChanged, n, epsilon
+				); 
+		cudaDeviceSynchronize(); 
+
+		CUDA_CHECK(cudaMemcpy(&hostChanged, deviceChanged, sizeof(int), cudaMemcpyDeviceToHost)); 
+	}
+
+
+	
+
+	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyHostToDevice)); 
+
+
+
+	cudaFree(deviceX);
+    cudaFree(deviceY);
+    cudaFree(deviceNeighborCount);  
+
+
+
+}
 
 
 using namespace std; 
@@ -64,17 +221,11 @@ using namespace std;
 
 int main(int argc, char* argv[]) {
 
-    srand(0); 
-
-    float normalTime; 
+    srand(0);  
 
     float epsilon = .5; 
-    int n, numThreads, minPnt; 
-
-    cudaEvent_t start, stop; 
-
-    cudaEventCreate(&start); 
-    cudaEventCreate(&stop); 
+    int n, minPnt; 
+ 
 
     cout << "Enter the number of elements desired: ";
 
@@ -82,75 +233,31 @@ int main(int argc, char* argv[]) {
 
     cout << "Enter min points: "; 
 
-    cin >> minPnt; 
+    cin >> minPnt;  
 
-    numThreads = 256; 
-
-    float* arrayOfPointsX = (float*) malloc(n * sizeof(float));
-    float* arrayOfPointsY = (float*) malloc(n * sizeof(float));
-    int* arrayOfNeighborsCount = (int*) malloc(n*sizeof(int)); 
+    float* hostX = (float*) malloc(n * sizeof(float));
+    float* hostY = (float*) malloc(n * sizeof(float));
+	int* hostLabeled = (int*) malloc(n * sizeof(int)); 
 
     for(int i = 0; i < n; i++) {
 
-        arrayOfPointsX[i] = (float)(rand() % 1000) / 100;
-        arrayOfPointsY[i] = (float)(rand() % 1000) / 100;
-        cout << "x: " << arrayOfPointsX[i] << " "; 
-        cout << "y: " << arrayOfPointsY[i] << endl;
+        hostX[i] = (float)(rand() % 1000) / 100;
+        hostY[i] = (float)(rand() % 1000) / 100;
+        cout << "x: " << hostX[i] << " "; 
+        cout << "y: " << hostY[i] << endl;
 
 
     }
 
 
-    float* in_arrayY; 
-    float* in_arrayX;
-    int* NeighborCount;
-
-
-    CUDA_CHECK(cudaMalloc((void**)&NeighborCount, (n * sizeof(int))));
-    CUDA_CHECK(cudaMalloc((void**)&in_arrayX, (n * sizeof(float))));
-    CUDA_CHECK(cudaMalloc((void**)&in_arrayY, (n * sizeof(float))));
-
-
-    CUDA_CHECK(cudaMemcpy(in_arrayX, arrayOfPointsX, n * sizeof(float), cudaMemcpyHostToDevice)); 
-    CUDA_CHECK(cudaMemcpy(in_arrayY, arrayOfPointsY, n * sizeof(float), cudaMemcpyHostToDevice));
-
-    
-    int blockSize = (n + numThreads - 1) / numThreads; 
-
-
-    cudaEventRecord(start); 
-
-    findNeighbors<<<blockSize, numThreads>>>(in_arrayX, in_arrayY, NeighborCount, n, epsilon, minPnt); 
-
-    cudaEventRecord(stop); 
-
-    cudaEventSynchronize(stop);
-
-    cudaEventElapsedTime(&normalTime, start, stop);
-
-
-    cudaDeviceSynchronize();
-
-
-    CUDA_CHECK(cudaMemcpy(arrayOfNeighborsCount, NeighborCount, n * sizeof(int), cudaMemcpyDeviceToHost)); 
-
-
-    cout << "Total time spent on normal: " << normalTime << endl;
-
-    for(int i = 0; i < n; i++){
-        cout << arrayOfNeighborsCount[i] << endl;
-    }
-
     
 
-
-    cudaFree(in_arrayX);
-    cudaFree(in_arrayY);
-    cudaFree(NeighborCount);  
+    dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt); 
 
 
-    
-
+	for(int i = 0; i < n; i++) {
+		cout << hostLabeled[i] << endl;
+	}
 
 
 
