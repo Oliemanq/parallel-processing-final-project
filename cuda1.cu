@@ -241,9 +241,16 @@ int main(int argc, char* argv[]) {
 
     findNeighbors<<<blockSize, numThreads>>>(in_arrayX, in_arrayY, NeighborCount, n, epsilon, minPnt); 
 
+
+    cudaDevice Synchronize(); 
+
+
+
+
+
     cudaEventRecord(stop); 
 
-    cudaEventSynchronize(stop);
+    cudaEventSynchronize(stop); 
 
     cudaEventElapsedTime(&normalTime, start, stop);
 
