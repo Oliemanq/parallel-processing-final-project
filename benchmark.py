@@ -13,6 +13,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import BoundaryNorm, ListedColormap
 
 
 ROOT = Path(__file__).resolve().parent
@@ -182,6 +183,52 @@ def make_graph(output_dir, rows):
     return graph_paths
 
 
+def make_cluster_plot(input_csv, output_path):
+    points = []
+    with input_csv.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            points.append(
+                (float(row["x"]), float(row["y"]), int(row["cluster"]))
+            )
+    if not points:
+        raise RuntimeError(f"No cluster points found in {input_csv}")
+
+    cluster_ids = sorted({cluster for _, _, cluster in points})
+    cluster_codes = {cluster: index for index, cluster in enumerate(cluster_ids)}
+    colors = []
+    palette = plt.get_cmap("tab20", max(1, len(cluster_ids)))
+    for index, cluster in enumerate(cluster_ids):
+        colors.append("#888888" if cluster == -2 else palette(index))
+
+    color_map = ListedColormap(colors)
+    norm = BoundaryNorm(
+        [index - 0.5 for index in range(len(cluster_ids) + 1)], len(cluster_ids)
+    )
+    figure, axis = plt.subplots(figsize=(8, 7), constrained_layout=True)
+    scatter = axis.scatter(
+        [x for x, _, _ in points],
+        [y for _, y, _ in points],
+        c=[cluster_codes[cluster] for _, _, cluster in points],
+        cmap=color_map,
+        norm=norm,
+        s=12,
+        alpha=0.8,
+    )
+    axis.set_xlabel("X coordinate")
+    axis.set_ylabel("Y coordinate")
+    axis.set_title("Serial CPU DBSCAN clusters")
+    axis.set_aspect("equal", adjustable="datalim")
+    axis.grid(True, alpha=0.2)
+
+    colorbar = figure.colorbar(scatter, ax=axis, ticks=range(len(cluster_ids)))
+    colorbar.ax.set_yticklabels(
+        ["Noise" if cluster == -2 else f"Cluster {cluster}" for cluster in cluster_ids]
+    )
+    colorbar.set_label("DBSCAN label")
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+
+
 def create_nsight_reports(nsys, binaries, output_dir, threads, elements):
     report_dir = output_dir / "nsight"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +278,7 @@ def parse_args():
     parser.add_argument(
         "--element-values",
         type=positive_int_list,
-        default=[20000, 50000, 100000, 1000000],
+        default=[5000, 10000, 20000, 50000, 100000],
         help="element counts for the second sweep (large CPU runs can be slow)",
     )
     parser.add_argument("--thread-sweep-elements", type=positive_int, default=1000)
@@ -292,6 +339,7 @@ def main():
             )
 
     rows = []
+    cluster_csv = None
     for experiment, program, threads, elements, y_value in configurations:
         for repeat in range(1, args.repeats + 1):
             print(
@@ -312,6 +360,8 @@ def main():
                 elements,
                 run_dir,
             )
+            if program == "cpu" and experiment == "thread_count" and repeat == 1:
+                cluster_csv = run_dir / "dbscan_serial_results.csv"
             rows.append(
                 {
                     "experiment": experiment,
@@ -330,6 +380,10 @@ def main():
     csv_path = output_dir / "benchmark_results.csv"
     write_results(csv_path, rows)
     graph_paths = make_graph(output_dir, rows)
+    if cluster_csv is None or not cluster_csv.is_file():
+        raise RuntimeError("The serial CPU run did not produce its cluster CSV.")
+    cluster_graph_path = output_dir / "cluster_coordinates.png"
+    make_cluster_plot(cluster_csv, cluster_graph_path)
     reports = create_nsight_reports(
         nsys,
         binaries,
@@ -341,6 +395,7 @@ def main():
     print(f"CSV: {csv_path}")
     for graph_path in graph_paths:
         print(f"Graph: {graph_path}")
+    print(f"Cluster graph: {cluster_graph_path}")
     for report in reports:
         print(f"Nsight report: {report}")
 
