@@ -2,13 +2,14 @@
 #include <cuda.h> 
 #include <string> 
 #include <random> 
+#include <cerrno>
+#include <climits>
+#include <chrono>
 #include <cstdlib> 
 #include <stdlib.h> 
 #include <ctime>
 #include <vector> 
 #include <cuda_runtime.h> 
-#include <cerrno>
-#include <climits>
 #include <iostream>  
 
 
@@ -45,20 +46,8 @@ __global__ void findNeighbors(
 		float epsilon, 
 		int minPnt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    extern __shared__ float s_mem[]; 
-    float* s_x = s_mem;
-    float* s_y = &s_mem[N]; 
 
     float epsilonSquared = epsilon * epsilon;
-
-    for (int j = threadIdx.x; j < N; j+=blockDim.x) {
-
-        s_x[j] = x[j];
-		s_y[j] = y[j];
-    }
-
-    __syncthreads(); 
 
     if(i >= N) {
 
@@ -68,8 +57,8 @@ __global__ void findNeighbors(
     int count = 0; 
     
     for(int k = 0; k < N; k++) {
-	    float dx = s_x[i] - s_x[k]; 
-	    float dy = s_y[i] - s_y[k]; 
+	    float dx = x[i] - x[k];
+	    float dy = y[i] - y[k];
 
 	    float distanceSquared = dx*dx + dy*dy; 
 
@@ -104,35 +93,20 @@ __global__ void propagateLabels(
 		int N, 
 		float epsilon
 		) {
-	extern __shared__ float s_mem[]; 
-	float* s_x = s_mem; 
-	float* s_y = &s_mem[N]; 
-
-	__shared__ int s_changed; 
-
 	int i = blockIdx.x * blockDim.x + threadIdx.x; 
-
-	if (threadIdx.x == 0) {
-		s_changed = 0; 
-
+	if (i >= N) {
+		return;
 	}
 
-	for (int k = threadIdx.x; k < N; k += blockDim.x) {
-		s_x[k] = x[k]; 
-		s_y[k] = y[k]; 
-	}
-
-	__syncthreads(); 
-
-	if (i < N) {
+	{
 		float epsilonSquared = epsilon * epsilon; 
 		int myLabel = labels[i]; 
 		int newLabel = myLabel; 
 
 		for(int j = 0; j < N; j++) {
 			if(isCore[j] == 1) {
-				float dx = s_x[i] - s_x[j]; 
-				float dy = s_y[i] - s_y[j];
+				float dx = x[i] - x[j];
+				float dy = y[i] - y[j];
 				float distanceSquared = dx*dx + dy*dy; 
 
 				if(distanceSquared <= epsilonSquared) {
@@ -146,13 +120,8 @@ __global__ void propagateLabels(
 
 		if (newLabel != myLabel) {
 			labels[i] = newLabel; 
-			s_changed = 1; 
+			atomicExch(globalChanged, 1);
 		}
-	}
-	__syncthreads(); 
-
-	if(threadIdx.x == 0 && s_changed == 1) {
-		*globalChanged = 1; 
 	}
 }
 
@@ -166,7 +135,8 @@ float dbscanHost(
 		int n, 
 		float epsilon, 
 		int minPnt,
-		int threadsPerBlock
+		int threadsPerBlock,
+		double& calculationTimeMs
 	       ){
 	float* deviceY; 
 	float* deviceX;
@@ -185,9 +155,6 @@ float dbscanHost(
 
 
 
-    size_t sharedBytes = 2 * n * sizeof(float); 
-
-
     CUDA_CHECK(cudaMalloc((void**)&deviceNeighborCount, (n * sizeof(int))));
     CUDA_CHECK(cudaMalloc((void**)&deviceX, (n * sizeof(float))));
     CUDA_CHECK(cudaMalloc((void**)&deviceY, (n * sizeof(float))));
@@ -196,6 +163,7 @@ float dbscanHost(
     CUDA_CHECK(cudaMalloc((void**)&deviceChanged, (sizeof(int))));
 
 
+	const auto calculationStart = std::chrono::steady_clock::now();
 	CUDA_CHECK(cudaMemcpy(deviceX, hostX, n * sizeof(float), cudaMemcpyHostToDevice));
 	CUDA_CHECK(cudaMemcpy(deviceY, hostY, n * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -204,12 +172,11 @@ float dbscanHost(
 
 
 
-	int threadsPerBlock = 256; 
-	int blocks = (n * threadsPerBlock - 1) / threadsPerBlock; 
+	int blocks = (n - 1) / threadsPerBlock + 1;
 
 	cudaEventRecord(start, 0);
 
-	findNeighbors <<<blocks, threadsPerBlock, sharedBytes>>> (
+	findNeighbors <<<blocks, threadsPerBlock>>> (
 			deviceX, deviceY, deviceNeighborCount, deviceIsCore, deviceLabels, n, epsilon, minPnt); 
 
 	
@@ -227,7 +194,7 @@ float dbscanHost(
 
 		
 
-		propagateLabels<<<blocks, threadsPerBlock, sharedBytes>>> (
+		propagateLabels<<<blocks, threadsPerBlock>>> (
 				deviceX, deviceY, deviceIsCore, deviceLabels, deviceChanged, n, epsilon
 				); 
 		
@@ -246,6 +213,9 @@ float dbscanHost(
 	
 
 	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyDeviceToHost)); 
+	const auto calculationEnd = std::chrono::steady_clock::now();
+	calculationTimeMs = std::chrono::duration<double, std::milli>(
+		calculationEnd - calculationStart).count();
 
 	cudaEventElapsedTime(&seconds, start, stop); 
 
@@ -263,7 +233,6 @@ using namespace std;
 
 
 int main(int argc, char* argv[]) {
-
 	if (argc != 4) {
 		cerr << "Usage: " << argv[0] << " THREADS ELEMENTS MIN_POINTS\n";
 		return EXIT_FAILURE;
@@ -286,12 +255,18 @@ int main(int argc, char* argv[]) {
 		cerr << "Thread count exceeds the CUDA device's block limit.\n";
 		return EXIT_FAILURE;
 	}
+	const int blocks = (n - 1) / threadsPerBlock + 1;
+	if (blocks > properties.maxGridSize[0]) {
+		cerr << "Dataset is too large for this CUDA device.\n";
+		return EXIT_FAILURE;
+	}
 
     srand(0);
 	
 	clock_t start = clock();
 	
 	float kSeconds = 0.0; 
+	double calculationTimeMs = 0.0;
 
 
 	float epsilon = .5;
@@ -313,7 +288,8 @@ int main(int argc, char* argv[]) {
 
     
 
-    kSeconds = dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt); 
+	kSeconds = dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt,
+						  threadsPerBlock, calculationTimeMs);
 
 	kSeconds /= 1000; 
 
@@ -327,8 +303,9 @@ int main(int argc, char* argv[]) {
 
 	cout << "Total program time: " << seconds << endl; 
 	cout << "Total Kernal time: " << kSeconds << endl;
+	cout << "Calculation time including transfers: "
+		 << calculationTimeMs << " ms" << endl;
 
 
     return 0; 
 }
-
