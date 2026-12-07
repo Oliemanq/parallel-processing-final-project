@@ -1,354 +1,196 @@
-#if __has_include(<omp.h>)
-#include <omp.h>
-#else
-extern "C" {
-double omp_get_wtime(void);
-int omp_get_max_threads(void);
-void omp_set_dynamic(int);
-void omp_set_num_threads(int);
-}
-#endif
-#include <atomic>
-#include <cerrno>
-#include <cmath>
-#include <cstdlib>
-#include <fstream>
+
 #include <iostream>
-#include <limits>
-#include <memory>
+#include <fstream>
 #include <vector>
+#include <chrono>
+#include <set>
+#include <cstdlib>
+#include <stdexcept>
+#include <iomanip>
 
-namespace {
+using namespace std;
 
-struct Point {
-    float x;
-    float y;
-};
+int main() {
+    srand(0);
 
-struct DBSCANResult {
-    std::vector<int> labels;
-    std::vector<int> neighborResults;
-    std::vector<unsigned char> core;
-    int clusterCount;
-    double elapsedMs;
-};
+    float epsilon = 0.5f;
+    int n, minPnt;
 
-float parseFloat(const char* text, const char* name) {
-    char* end = nullptr;
-    errno = 0;
-    const float value = std::strtof(text, &end);
-    if (errno != 0 || end == text || *end != '\0' || !std::isfinite(value)) {
-        std::cerr << "Invalid " << name << ": " << text << '\n';
-        std::exit(EXIT_FAILURE);
+    cout << "Enter the number of elements desired: ";
+    cin >> n;
+
+    cout << "Enter min points: ";
+    cin >> minPnt;
+
+    if (!cin || n <= 0 || minPnt <= 0) {
+        cerr << "Invalid input.\n";
+        return 1;
     }
-    return value;
-}
 
-int parsePositiveInt(const char* text, const char* name) {
-    char* end = nullptr;
-    errno = 0;
-    const long value = std::strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value < 1 ||
-        value > std::numeric_limits<int>::max()) {
-        std::cerr << "Invalid " << name << ": " << text << '\n';
-        std::exit(EXIT_FAILURE);
+    vector<float> x(n), y(n);
+    vector<int> neighborCount(n);
+    vector<int> labels(n), nextLabels(n), finalLabels(n);
+
+    // Generate points
+    for (int i = 0; i < n; i++) {
+        x[i] = (float)(rand() % 1000) / 100;
+        y[i] = (float)(rand() % 1000) / 100;
     }
-    return static_cast<int>(value);
-}
 
-float distanceSquared(const Point& a, const Point& b) {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    return dx * dx + dy * dy;
-}
+    float epsilonSquared = epsilon * epsilon;
 
-int findRoot(std::atomic<int>* parent, int point) {
-    int current = point;
-    while (true) {
-        int next = parent[current].load(std::memory_order_relaxed);
-        if (next == current) {
-            return current;
-        }
-        const int grandparent =
-            parent[next].load(std::memory_order_relaxed);
-        parent[current].compare_exchange_weak(
-            next, grandparent, std::memory_order_relaxed);
-        current = next;
-    }
-}
+    auto start = chrono::high_resolution_clock::now();
 
-void unite(std::atomic<int>* parent, int a, int b) {
-    while (true) {
-        const int rootA = findRoot(parent, a);
-        const int rootB = findRoot(parent, b);
-        if (rootA == rootB) {
-            return;
+    // =========================================
+    // 1. FIND NEIGHBORS AND CORE POINTS
+    // =========================================
+
+    for (int i = 0; i < n; i++) {
+        int count = 0;
+
+        for (int j = 0; j < n; j++) {
+            float dx = x[i] - x[j];
+            float dy = y[i] - y[j];
+
+            if (dx * dx + dy * dy <= epsilonSquared)
+                count++;
         }
 
-        const int smallerRoot = rootA < rootB ? rootA : rootB;
-        const int largerRoot = rootA < rootB ? rootB : rootA;
-        int expected = largerRoot;
-        if (parent[largerRoot].compare_exchange_weak(
-                expected, smallerRoot, std::memory_order_relaxed)) {
-            return;
-        }
+        neighborCount[i] = (count < minPnt) ? -1 : count;
     }
-}
 
-DBSCANResult runOpenMP(const std::vector<Point>& points, float epsilon,
-                       int minPoints, int threadCount) {
-    const int n = static_cast<int>(points.size());
-    const float epsilonSquared = epsilon * epsilon;
-    DBSCANResult result{std::vector<int>(n, 0),
-                        std::vector<int>(n, -1),
-                        std::vector<unsigned char>(n, 0), 0, 0.0};
-    std::unique_ptr<std::atomic<int>[]> parent(
-        new std::atomic<int>[static_cast<std::size_t>(n)]);
-    std::vector<int> rootToLabel(n, 0);
+    // =========================================
+    // 2. INITIALIZE CLUSTERS
+    // =========================================
 
-    omp_set_dynamic(0);
-    omp_set_num_threads(threadCount);
-    const double start = omp_get_wtime();
+    for (int i = 0; i < n; i++) {
+        labels[i] = (neighborCount[i] == -1) ? -1 : i;
+    }
 
-#pragma omp parallel
-    {
-#pragma omp for schedule(static)
-        for (int i = 0; i < n; ++i) {
-            int neighborCount = 0;
-            for (int j = 0; j < n; ++j) {
-                if (distanceSquared(points[i], points[j]) <= epsilonSquared) {
-                    ++neighborCount;
-                }
-            }
-            result.neighborResults[i] =
-                neighborCount < minPoints ? -1 : neighborCount;
-            result.core[i] = result.neighborResults[i] >= 0;
-            parent[i].store(i, std::memory_order_relaxed);
-        }
+    // =========================================
+    // 3. PROPAGATE CLUSTER LABELS
+    // =========================================
 
-#pragma omp for schedule(static)
-        for (int i = 0; i < n; ++i) {
-            if (!result.core[i]) {
+    bool changed;
+    int iterations = 0;
+
+    do {
+        changed = false;
+
+        for (int i = 0; i < n; i++) {
+            if (neighborCount[i] == -1) {
+                nextLabels[i] = -1;
                 continue;
             }
-            for (int j = i + 1; j < n; ++j) {
-                if (result.core[j] &&
-                    distanceSquared(points[i], points[j]) <= epsilonSquared) {
-                    unite(parent.get(), i, j);
+
+            int smallest = labels[i];
+
+            for (int j = 0; j < n; j++) {
+                if (neighborCount[j] == -1)
+                    continue;
+
+                float dx = x[i] - x[j];
+                float dy = y[i] - y[j];
+
+                if (dx * dx + dy * dy <= epsilonSquared) {
+                    if (labels[j] < smallest)
+                        smallest = labels[j];
                 }
             }
+
+            nextLabels[i] = smallest;
+
+            if (smallest != labels[i])
+                changed = true;
         }
 
-#pragma omp single
-        {
-            for (int i = 0; i < n; ++i) {
-                if (result.core[i] &&
-                    findRoot(parent.get(), i) == i) {
-                    rootToLabel[i] = ++result.clusterCount;
-                }
-            }
-        }
+        labels.swap(nextLabels);
+        iterations++;
 
-#pragma omp for schedule(static)
-        for (int i = 0; i < n; ++i) {
-            int smallestRoot = n;
-            if (result.core[i]) {
-                smallestRoot = findRoot(parent.get(), i);
-            } else {
-                for (int j = 0; j < n; ++j) {
-                    if (result.core[j] &&
-                        distanceSquared(points[i], points[j]) <=
-                            epsilonSquared) {
-                        const int root = findRoot(parent.get(), j);
-                        if (root < smallestRoot) {
-                            smallestRoot = root;
-                        }
-                    }
-                }
-            }
-            if (smallestRoot != n) {
-                result.labels[i] = rootToLabel[smallestRoot];
-            }
-        }
-    }
+        if (iterations >= n && changed)
+            throw runtime_error("Cluster propagation did not converge.");
 
-    result.elapsedMs = (omp_get_wtime() - start) * 1000.0;
-    return result;
-}
+    } while (changed);
 
-std::vector<int> runSerial(const std::vector<Point>& points, float epsilon,
-                           int minPoints) {
-    const int n = static_cast<int>(points.size());
-    const float epsilonSquared = epsilon * epsilon;
-    std::vector<unsigned char> core(n, 0);
-    std::vector<int> parent(n);
-    std::vector<int> rootToLabel(n, 0);
-    std::vector<int> labels(n, 0);
+    // =========================================
+    // 4. ASSIGN BORDER POINTS
+    // =========================================
 
-    for (int i = 0; i < n; ++i) {
-        int neighborCount = 0;
-        for (int j = 0; j < n; ++j) {
-            if (distanceSquared(points[i], points[j]) <= epsilonSquared) {
-                ++neighborCount;
-            }
-        }
-        core[i] = neighborCount >= minPoints;
-        parent[i] = i;
-    }
-
-    const auto findSerialRoot = [&parent](int point) {
-        int root = point;
-        while (parent[root] != root) {
-            root = parent[root];
-        }
-        while (parent[point] != point) {
-            const int next = parent[point];
-            parent[point] = root;
-            point = next;
-        }
-        return root;
-    };
-
-    for (int i = 0; i < n; ++i) {
-        if (!core[i]) {
+    for (int i = 0; i < n; i++) {
+        if (neighborCount[i] != -1) {
+            finalLabels[i] = labels[i];
             continue;
         }
-        for (int j = i + 1; j < n; ++j) {
-            if (core[j] &&
-                distanceSquared(points[i], points[j]) <= epsilonSquared) {
-                int rootI = findSerialRoot(i);
-                int rootJ = findSerialRoot(j);
-                if (rootI != rootJ) {
-                    const int smallerRoot = rootI < rootJ ? rootI : rootJ;
-                    const int largerRoot = rootI < rootJ ? rootJ : rootI;
-                    parent[largerRoot] = smallerRoot;
-                }
+
+        int cluster = -1;
+
+        for (int j = 0; j < n; j++) {
+            if (neighborCount[j] == -1)
+                continue;
+
+            float dx = x[i] - x[j];
+            float dy = y[i] - y[j];
+
+            if (dx * dx + dy * dy <= epsilonSquared) {
+                if (cluster == -1 || labels[j] < cluster)
+                    cluster = labels[j];
             }
         }
+
+        finalLabels[i] = cluster;
     }
 
-    int clusterCount = 0;
-    for (int i = 0; i < n; ++i) {
-        if (core[i] && findSerialRoot(i) == i) {
-            rootToLabel[i] = ++clusterCount;
-        }
+    // =========================================
+    // 5. IDENTIFY NOISE
+    // =========================================
+
+    for (int i = 0; i < n; i++) {
+        if (finalLabels[i] == -1)
+            finalLabels[i] = -2;
     }
 
-    for (int i = 0; i < n; ++i) {
-        int smallestRoot = n;
-        if (core[i]) {
-            smallestRoot = findSerialRoot(i);
-        } else {
-            for (int j = 0; j < n; ++j) {
-                if (core[j] &&
-                    distanceSquared(points[i], points[j]) <= epsilonSquared) {
-                    const int root = findSerialRoot(j);
-                    if (root < smallestRoot) {
-                        smallestRoot = root;
-                    }
-                }
-            }
-        }
-        if (smallestRoot != n) {
-            labels[i] = rootToLabel[smallestRoot];
-        }
-    }
-    return labels;
-}
+    auto end = chrono::high_resolution_clock::now();
 
-}  // namespace
+    // =========================================
+    // RESULTS
+    // =========================================
 
-int main(int argc, char* argv[]) {
-    if (argc > 4) {
-        std::cerr << "Usage: " << argv[0]
-                  << " [epsilon=0.5] [threads=omp_max] [labels.csv]\n";
-        return EXIT_FAILURE;
-    }
-
-    int n;
-    std::cout << "Enter the number of elements desired: ";
-    if (!(std::cin >> n) || n < 1) {
-        std::cerr << "Invalid number of elements\n";
-        return EXIT_FAILURE;
-    }
-
-    int minPoints;
-    std::cout << "Enter min points: ";
-    if (!(std::cin >> minPoints) || minPoints < 1) {
-        std::cerr << "Invalid min points\n";
-        return EXIT_FAILURE;
-    }
-
-    const float epsilon = argc > 1 ? parseFloat(argv[1], "epsilon") : 0.5f;
-    const int threads = argc > 2
-                            ? parsePositiveInt(argv[2], "threads")
-                            : omp_get_max_threads();
-    if (epsilon < 0.0f) {
-        std::cerr << "epsilon must be non-negative\n";
-        return EXIT_FAILURE;
-    }
-
-    std::vector<Point> points(n);
-    std::srand(0);
-    for (Point& point : points) {
-        point.x = static_cast<float>(std::rand() % 1000) / 100.0f;
-        point.y = static_cast<float>(std::rand() % 1000) / 100.0f;
-    }
-
-    const DBSCANResult result = runOpenMP(points, epsilon, minPoints, threads);
-    const int verificationPoints = n < 512 ? n : 512;
-    const std::vector<Point> verificationInput(
-        points.begin(), points.begin() + verificationPoints);
-    const DBSCANResult parallelVerification =
-        runOpenMP(verificationInput, epsilon, minPoints, threads);
-    const std::vector<int> serialVerification =
-        runSerial(verificationInput, epsilon, minPoints);
-    if (parallelVerification.labels != serialVerification) {
-        std::cerr << "Serial verification failed\n";
-        return EXIT_FAILURE;
-    }
-
+    set<int> clusters;
+    int noise = 0;
     int coreCount = 0;
-    int noiseCount = 0;
-    for (int i = 0; i < n; ++i) {
-        coreCount += result.core[i] != 0;
-        noiseCount += result.labels[i] == 0;
+
+    for (int i = 0; i < n; i++) {
+        if (finalLabels[i] == -2)
+            noise++;
+        else
+            clusters.insert(finalLabels[i]);
+
+        if (neighborCount[i] != -1)
+            coreCount++;
     }
 
-    const std::size_t displayedResults =
-        result.neighborResults.size() < 10 ? result.neighborResults.size() : 10;
-    std::cout << "CPU: OpenMP (" << threads << " threads)\n"
-              << "Points: " << n << ", epsilon: " << epsilon
-              << ", min_points: " << minPoints << '\n'
-              << "CPU neighbor-count output (first " << displayedResults
-              << "; -1 means below min_points):";
-    for (std::size_t i = 0; i < displayedResults; ++i) {
-        std::cout << ' ' << result.neighborResults[i];
-    }
-    std::cout << '\n'
-              << "Clusters: " << result.clusterCount << ", core points: "
-              << coreCount << ", noise points: " << noiseCount << '\n'
-              << "OpenMP time: " << result.elapsedMs << " ms\n"
-              << "Serial verification passed for " << verificationPoints
-              << " points\n";
+    double totalTime =
+        chrono::duration<double, milli>(end - start).count();
 
-    if (argc > 3) {
-        std::ofstream labelsFile(argv[3]);
-        if (!labelsFile) {
-            std::cerr << "Could not open labels output file: " << argv[3]
-                      << '\n';
-            return EXIT_FAILURE;
-        }
-        labelsFile << "point_index,cluster_id\n";
-        for (int i = 0; i < n; ++i) {
-            labelsFile << i << ',' << result.labels[i] << '\n';
-        }
-        if (!labelsFile) {
-            std::cerr << "Failed while writing labels output file: " << argv[3]
-                      << '\n';
-            return EXIT_FAILURE;
-        }
-    }
+    cout << "\nSerial CPU DBSCAN Results\n";
+    cout << "Points: " << n << endl;
+    cout << "Core points: " << coreCount << endl;
+    cout << "Clusters: " << clusters.size() << endl;
+    cout << "Noise points: " << noise << endl;
+    cout << "Propagation iterations: " << iterations << endl;
+    cout << "Execution time: " << totalTime << " ms\n";
 
-    return EXIT_SUCCESS;
+    // Save CSV
+    ofstream file("dbscan_serial_results.csv");
+
+    file << "x,y,cluster\n" << setprecision(9);
+
+    for (int i = 0; i < n; i++)
+        file << x[i] << "," << y[i] << "," << finalLabels[i] << "\n";
+
+    file.close();
+
+    cout << "Saved dbscan_serial_results.csv\n";
+
+    return 0;
 }
