@@ -1,0 +1,5 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "/tmp/dbscan_cpu_cli": true
+    }
+}

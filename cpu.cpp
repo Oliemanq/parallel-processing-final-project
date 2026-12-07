@@ -7,25 +7,43 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <iomanip>
+#include <cerrno>
+#include <limits>
 
 using namespace std;
 
-int main() {
+bool parsePositiveInt(const char* text, const char* name, int& value) {
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed < 1 ||
+        parsed > numeric_limits<int>::max()) {
+        cerr << "Invalid " << name << ": " << text << '\n';
+        return false;
+    }
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+int main(int argc, char* argv[]) {
+    if (argc != 4) {
+        cerr << "Usage: " << argv[0] << " THREADS ELEMENTS MIN_POINTS\n";
+        return 1;
+    }
+
+    int threads;
+    int n;
+    int minPnt;
+    if (!parsePositiveInt(argv[1], "thread count", threads) ||
+        !parsePositiveInt(argv[2], "element count", n) ||
+        !parsePositiveInt(argv[3], "min points", minPnt)) {
+        return 1;
+    }
+    (void)threads;
+
     srand(0);
 
     float epsilon = 0.5f;
-    int n, minPnt;
-
-    cout << "Enter the number of elements desired: ";
-    cin >> n;
-
-    cout << "Enter min points: ";
-    cin >> minPnt;
-
-    if (!cin || n <= 0 || minPnt <= 0) {
-        cerr << "Invalid input.\n";
-        return 1;
-    }
 
     vector<float> x(n), y(n);
     vector<int> neighborCount(n);

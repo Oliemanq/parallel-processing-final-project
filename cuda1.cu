@@ -14,8 +14,20 @@
 
 namespace {
 
-constexpr int THREADS_PER_BLOCK = 256;
 constexpr float EPSILON = 0.5f;
+
+bool parsePositiveInt(const char* text, const char* name, int& value) {
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed < 1 ||
+        parsed > std::numeric_limits<int>::max()) {
+        std::cerr << "Invalid " << name << ": " << text << '\n';
+        return false;
+    }
+    value = static_cast<int>(parsed);
+    return true;
+}
 
 // =============================================
 // CUDA ERROR HANDLING AND SPATIAL GRID HELPERS
@@ -241,19 +253,19 @@ __global__ void assignBorderPoints(
 // MAIN
 // =============================================
 
-int main() {
-    // INPUT
-    int n = 0;
-    int minPoints = 0;
-    std::cout << "Enter the number of elements desired: ";
-    if (!(std::cin >> n) || n <= 0) {
-        std::cerr << "Invalid number of elements.\n";
+int main(int argc, char* argv[]) {
+    if (argc != 4) {
+        std::cerr << "Usage: " << argv[0]
+                  << " THREADS ELEMENTS MIN_POINTS\n";
         return EXIT_FAILURE;
     }
 
-    std::cout << "Enter min points: ";
-    if (!(std::cin >> minPoints) || minPoints <= 0) {
-        std::cerr << "Invalid min points.\n";
+    int threadsPerBlock;
+    int n;
+    int minPoints;
+    if (!parsePositiveInt(argv[1], "thread count", threadsPerBlock) ||
+        !parsePositiveInt(argv[2], "element count", n) ||
+        !parsePositiveInt(argv[3], "min points", minPoints)) {
         return EXIT_FAILURE;
     }
 
@@ -300,12 +312,12 @@ int main() {
         cudaDeviceProp properties;
         CUDA_CHECK(cudaGetDevice(&device));
         CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-        if (THREADS_PER_BLOCK > properties.maxThreadsPerBlock) {
+        if (threadsPerBlock > properties.maxThreadsPerBlock) {
             throw std::runtime_error(
-                "The CUDA device does not support 256 threads per block.");
+                "Thread count exceeds the CUDA device's block limit.");
         }
 
-        const int blocks = (n - 1) / THREADS_PER_BLOCK + 1;
+        const int blocks = (n - 1) / threadsPerBlock + 1;
         if (blocks > properties.maxGridSize[0]) {
             throw std::runtime_error(
                 "The dataset is too large for this CUDA device.");
@@ -363,19 +375,19 @@ int main() {
         CUDA_CHECK(cudaMemcpy(deviceCellHeads, emptyCellHeads.data(), cellBytes,
                               cudaMemcpyHostToDevice));
 
-        buildSpatialIndex<<<blocks, THREADS_PER_BLOCK>>>(
+        buildSpatialIndex<<<blocks, threadsPerBlock>>>(
             deviceX, deviceY, deviceCellHeads, deviceNextPoint, n, minX, minY,
             EPSILON, gridWidth, gridHeight);
         CUDA_CHECK(cudaGetLastError());
 
-        findNeighbors<<<blocks, THREADS_PER_BLOCK>>>(
+        findNeighbors<<<blocks, threadsPerBlock>>>(
             deviceX, deviceY, deviceCellHeads, deviceNextPoint,
             deviceNeighborCounts, deviceCorePoints, n, minPoints, EPSILON,
             minX, minY, gridWidth, gridHeight);
         CUDA_CHECK(cudaGetLastError());
 
         // 2. INITIALIZE AND PROPAGATE CLUSTER LABELS
-        initializeClusters<<<blocks, THREADS_PER_BLOCK>>>(
+        initializeClusters<<<blocks, threadsPerBlock>>>(
             deviceCorePoints, deviceLabelsA, n);
         CUDA_CHECK(cudaGetLastError());
 
@@ -385,7 +397,7 @@ int main() {
         int changed = 0;
         do {
             CUDA_CHECK(cudaMemset(deviceChanged, 0, sizeof(int)));
-            propagateClusters<<<blocks, THREADS_PER_BLOCK>>>(
+            propagateClusters<<<blocks, threadsPerBlock>>>(
                 deviceX, deviceY, deviceCellHeads, deviceNextPoint,
                 deviceCorePoints, oldLabels, newLabels, deviceChanged, n,
                 EPSILON, minX, minY, gridWidth, gridHeight);
@@ -402,7 +414,7 @@ int main() {
         } while (changed);
 
         // 3. ASSIGN BORDER POINTS AND COPY RESULTS
-        assignBorderPoints<<<blocks, THREADS_PER_BLOCK>>>(
+        assignBorderPoints<<<blocks, threadsPerBlock>>>(
             deviceX, deviceY, deviceCellHeads, deviceNextPoint,
             deviceCorePoints, oldLabels, deviceFinalLabels, n, EPSILON, minX,
             minY, gridWidth, gridHeight);

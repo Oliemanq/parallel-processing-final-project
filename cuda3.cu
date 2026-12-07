@@ -22,17 +22,6 @@ void checkCuda(cudaError_t error, const char* file, int line) {
 
 #define CUDA_CHECK(error) checkCuda((error), __FILE__, __LINE__)
 
-float parseFloat(const char* text, const char* name) {
-    char* end = nullptr;
-    errno = 0;
-    const float value = std::strtof(text, &end);
-    if (errno != 0 || end == text || *end != '\0' || !std::isfinite(value)) {
-        std::cerr << "Invalid " << name << ": " << text << '\n';
-        std::exit(EXIT_FAILURE);
-    }
-    return value;
-}
-
 int parseInt(const char* text, const char* name, long maximum) {
     char* end = nullptr;
     errno = 0;
@@ -94,35 +83,19 @@ __global__ void findNeighborsTiled(const float* x, const float* y,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc > 3) {
+    if (argc != 4) {
         std::cerr << "Usage: " << argv[0]
-                  << " [epsilon=0.5] [threads_per_block=256]\n";
+                  << " THREADS ELEMENTS MIN_POINTS\n";
         return EXIT_FAILURE;
     }
 
-    int n;
-    std::cout << "Enter the number of elements desired: ";
-    if (!(std::cin >> n) || n < 1) {
-        std::cerr << "Invalid number of elements\n";
-        return EXIT_FAILURE;
-    }
-
-    int minPoints;
-    std::cout << "Enter min points: ";
-    if (!(std::cin >> minPoints) || minPoints < 1) {
-        std::cerr << "Invalid min points\n";
-        return EXIT_FAILURE;
-    }
-
-    const float epsilon = argc > 1 ? parseFloat(argv[1], "epsilon") : 0.5f;
     const int threads =
-        argc > 2
-            ? parseInt(argv[2], "threads_per_block", MAX_THREADS_PER_BLOCK)
-            : 256;
-    if (epsilon < 0.0f) {
-        std::cerr << "epsilon must be non-negative\n";
-        return EXIT_FAILURE;
-    }
+        parseInt(argv[1], "thread count", MAX_THREADS_PER_BLOCK);
+    const int n =
+        parseInt(argv[2], "element count", std::numeric_limits<int>::max());
+    const int minPoints =
+        parseInt(argv[3], "min points", std::numeric_limits<int>::max());
+    constexpr float epsilon = 0.5f;
 
     std::vector<float> x(n);
     std::vector<float> y(n);

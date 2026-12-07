@@ -10,13 +10,28 @@
 #include <cstdlib>
 #include <iomanip>
 #include <stdexcept>
+#include <cerrno>
+#include <limits>
 
 using namespace std;
 
-const int THREADS = 32;
-const int N = 10000;
+int THREADS = 32;
+int N = 10000;
 const float EPSILON = 2.0f;
-const int MIN_PTS = 5;
+int MIN_PTS = 5;
+
+bool parsePositiveInt(const char* text, const char* name, int& value) {
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed < 1 ||
+        parsed > numeric_limits<int>::max()) {
+        cerr << "Invalid " << name << ": " << text << '\n';
+        return false;
+    }
+    value = static_cast<int>(parsed);
+    return true;
+}
 
 // =============================================
 // PARALLEL LOOP
@@ -220,8 +235,19 @@ void saveResults(
 // MAIN
 // =============================================
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc != 4) {
+        cerr << "Usage: " << argv[0] << " THREADS ELEMENTS MIN_POINTS\n";
+        return 1;
+    }
+
     try {
+        if (!parsePositiveInt(argv[1], "thread count", THREADS) ||
+            !parsePositiveInt(argv[2], "element count", N) ||
+            !parsePositiveInt(argv[3], "min points", MIN_PTS)) {
+            return 1;
+        }
+
         vector<float> x(N), y(N);
         vector<int> counts(N), core(N);
         vector<int> labels(N), finalLabels(N);

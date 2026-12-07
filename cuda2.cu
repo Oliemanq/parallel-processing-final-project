@@ -7,10 +7,25 @@
 #include <ctime>
 #include <vector> 
 #include <cuda_runtime.h> 
+#include <cerrno>
+#include <climits>
 #include <iostream>  
 
 
 using namespace std; 
+
+bool parsePositiveInt(const char* text, const char* name, int& value) {
+	char* end = nullptr;
+	errno = 0;
+	const long parsed = strtol(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || parsed < 1 ||
+		parsed > INT_MAX) {
+		cerr << "Invalid " << name << ": " << text << '\n';
+		return false;
+	}
+	value = static_cast<int>(parsed);
+	return true;
+}
 
 #define CUDA_CHECK(err) { \
     if(err != cudaSuccess) { \
@@ -150,7 +165,8 @@ void dbscanHost(
 		int* hostLabels, 
 		int n, 
 		float epsilon, 
-		int minPnt
+		int minPnt,
+		int threadsPerBlock
 	       ){
 	float* deviceY; 
 	float* deviceX;
@@ -171,16 +187,15 @@ void dbscanHost(
     CUDA_CHECK(cudaMalloc((void**)&deviceChanged, (sizeof(int))));
 
 
-	CUDA_CHECK(cudaMemcpy(deviceX, hostX, n * sizeof(int), cudaMemcpyHostToDevice)); 
-	CUDA_CHECK(cudaMemcpy(deviceY, hostY, n * sizeof(int), cudaMemcpyHostToDevice)); 
+	CUDA_CHECK(cudaMemcpy(deviceX, hostX, n * sizeof(float), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(deviceY, hostY, n * sizeof(float), cudaMemcpyHostToDevice));
 
 
     
 
 
 
-	int threadsPerBlock = 256; 
-	int blocks = (n * threadsPerBlock - 1) / threadsPerBlock; 
+	int blocks = (n - 1) / threadsPerBlock + 1;
 
 	findNeighbors <<<blocks, threadsPerBlock, sharedBytes>>> (
 			deviceX, deviceY, deviceNeighborCount, deviceIsCore, deviceLabels, n, epsilon, minPnt); 
@@ -203,7 +218,7 @@ void dbscanHost(
 
 	
 
-	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyHostToDevice)); 
+	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyDeviceToHost));
 
 
 
@@ -221,19 +236,32 @@ using namespace std;
 
 int main(int argc, char* argv[]) {
 
-    srand(0);  
+	if (argc != 4) {
+		cerr << "Usage: " << argv[0] << " THREADS ELEMENTS MIN_POINTS\n";
+		return EXIT_FAILURE;
+	}
 
-    float epsilon = .5; 
-    int n, minPnt; 
- 
+	int threadsPerBlock;
+	int n;
+	int minPnt;
+	if (!parsePositiveInt(argv[1], "thread count", threadsPerBlock) ||
+		!parsePositiveInt(argv[2], "element count", n) ||
+		!parsePositiveInt(argv[3], "min points", minPnt)) {
+		return EXIT_FAILURE;
+	}
 
-    cout << "Enter the number of elements desired: ";
+	int device = 0;
+	cudaDeviceProp properties;
+	CUDA_CHECK(cudaGetDevice(&device));
+	CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+	if (threadsPerBlock > properties.maxThreadsPerBlock) {
+		cerr << "Thread count exceeds the CUDA device's block limit.\n";
+		return EXIT_FAILURE;
+	}
 
-    cin >> n; 
+	srand(0);
 
-    cout << "Enter min points: "; 
-
-    cin >> minPnt;  
+	float epsilon = .5;
 
     float* hostX = (float*) malloc(n * sizeof(float));
     float* hostY = (float*) malloc(n * sizeof(float));
@@ -252,7 +280,8 @@ int main(int argc, char* argv[]) {
 
     
 
-    dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt); 
+	dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt,
+			   threadsPerBlock);
 
 
 	for(int i = 0; i < n; i++) {
