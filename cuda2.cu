@@ -159,7 +159,7 @@ __global__ void propagateLabels(
 
 
 
-void dbscanHost(
+float dbscanHost(
 		const float* hostX, 
 		const float* hostY, 
 		int* hostLabels, 
@@ -174,6 +174,15 @@ void dbscanHost(
     int* deviceIsCore; 
     int* deviceLabels; 
     int* deviceChanged; 
+	float seconds = 0.0f; 
+
+	cudaEvent_t start, stop; 
+
+	cudaEventCreate(&start); 
+	cudaEventCreate(&stop); 
+
+
+
 
 
     size_t sharedBytes = 2 * n * sizeof(float); 
@@ -195,11 +204,19 @@ void dbscanHost(
 
 
 
-	int blocks = (n - 1) / threadsPerBlock + 1;
+	int threadsPerBlock = 256; 
+	int blocks = (n * threadsPerBlock - 1) / threadsPerBlock; 
+
+	cudaEventRecord(start, 0);
 
 	findNeighbors <<<blocks, threadsPerBlock, sharedBytes>>> (
 			deviceX, deviceY, deviceNeighborCount, deviceIsCore, deviceLabels, n, epsilon, minPnt); 
 
+	
+
+	 
+
+	
 	cudaDeviceSynchronize(); 
 
 
@@ -207,9 +224,19 @@ void dbscanHost(
 	while (hostChanged) {
 		hostChanged = 0; 
 		CUDA_CHECK(cudaMemcpy(deviceChanged, &hostChanged, sizeof(int), cudaMemcpyHostToDevice)); 
+
+		
+
 		propagateLabels<<<blocks, threadsPerBlock, sharedBytes>>> (
 				deviceX, deviceY, deviceIsCore, deviceLabels, deviceChanged, n, epsilon
 				); 
+		
+		cudaEventRecord(stop, 0); 
+		CUDA_CHECK(cudaEventSynchronize(stop));
+
+		
+
+
 		cudaDeviceSynchronize(); 
 
 		CUDA_CHECK(cudaMemcpy(&hostChanged, deviceChanged, sizeof(int), cudaMemcpyDeviceToHost)); 
@@ -218,15 +245,16 @@ void dbscanHost(
 
 	
 
-	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(hostLabels, deviceLabels, n * sizeof(int), cudaMemcpyDeviceToHost)); 
 
-
+	cudaEventElapsedTime(&seconds, start, stop); 
 
 	cudaFree(deviceX);
     cudaFree(deviceY);
     cudaFree(deviceNeighborCount);  
 
 
+	return seconds; 
 
 }
 
@@ -259,7 +287,12 @@ int main(int argc, char* argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	srand(0);
+    srand(0);
+	
+	clock_t start = clock();
+	
+	float kSeconds = 0.0; 
+
 
 	float epsilon = .5;
 
@@ -280,14 +313,20 @@ int main(int argc, char* argv[]) {
 
     
 
-	dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt,
-			   threadsPerBlock);
+    kSeconds = dbscanHost(hostX, hostY, hostLabeled, n, epsilon, minPnt); 
 
+	kSeconds /= 1000; 
 
 	for(int i = 0; i < n; i++) {
 		cout << hostLabeled[i] << endl;
 	}
 
+	clock_t end = clock(); 
+
+	double seconds = (double)(end - start) / CLOCKS_PER_SEC;
+
+	cout << "Total program time: " << seconds << endl; 
+	cout << "Total Kernal time: " << kSeconds << endl;
 
 
     return 0; 
